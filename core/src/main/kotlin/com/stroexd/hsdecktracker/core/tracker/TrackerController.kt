@@ -20,7 +20,7 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
     /** Called synchronously after each state transition so durable journals can preserve ordering. */
     var onStateChanged: (previous: TrackerState?, current: TrackerState?) -> Unit = { _, _ -> }
 
-    private fun setState(next: TrackerState?) {
+    @Synchronized private fun setState(next: TrackerState?) {
         val previous = _state.value
         if (previous == next) return
         _state.value = next
@@ -37,31 +37,38 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
     private val seenCards = mutableListOf<SeenCard>()
     private var detectedPlayerClass: HsClass? = null
 
-    fun start(deck: Deck) {
+    @Synchronized fun start(deck: Deck) {
         selectedDeck = deck
         setState(TrackerState.start(deck, clock()))
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         selectedDeck = null
         setState(null)
     }
 
-    fun update(transform: (TrackerState) -> TrackerState) {
+    @Synchronized
+    fun stopIfUnchanged(expected: TrackerState?): Boolean {
+        if (_state.value != expected) return false
+        stop()
+        return true
+    }
+
+    @Synchronized fun update(transform: (TrackerState) -> TrackerState) {
         val current = _state.value ?: return
         setState(transform(current))
     }
 
-    fun newGame() = update { it.resetForNewGame(clock()) }
+    @Synchronized fun newGame() = update { it.resetForNewGame(clock()) }
 
-    fun finishGame(result: MatchResult, opponentArchetype: String? = null): MatchRecord? {
+    @Synchronized fun finishGame(result: MatchResult, opponentArchetype: String? = null): MatchRecord? {
         val current = _state.value ?: return null
         val record = current.toMatchRecord(result, clock(), opponentArchetype = opponentArchetype)
         setState(current.resetForNewGame(clock(), active = false))
         return record
     }
 
-    fun restore(restored: TrackerState) {
+    @Synchronized fun restore(restored: TrackerState) {
         selectedDeck = restored.deckId?.let { id ->
             Deck(
                 id = id,
@@ -76,7 +83,7 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
         setState(restored)
     }
 
-    fun onGameEvent(event: GameEvent, db: CardDatabase): MatchRecord? {
+    @Synchronized fun onGameEvent(event: GameEvent, db: CardDatabase): MatchRecord? {
         when (event) {
             GameEvent.GameStarted -> {
                 seenCards.clear()
@@ -100,11 +107,12 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
     }
 
     private fun onClassDetected(event: GameEvent.ClassDetected) {
-        if (!event.hsClass.isPlayable) return
         if (!event.friendly) {
-            update { it.withOpponentClass(event.hsClass) }
+            if (event.hsClass.isPlayable || event.hsClass == HsClass.UNKNOWN)
+                update { it.withDetectedOpponentClass(event.hsClass) }
             return
         }
+        if (!event.hsClass.isPlayable) return
         detectedPlayerClass = event.hsClass
         val current = _state.value ?: return
         if (current.deckCards.isNotEmpty() && current.playerClass.isPlayable && current.playerClass != event.hsClass) {
@@ -115,6 +123,7 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
                 autoTracked = current.autoTracked,
                 playerClass = event.hsClass,
                 opponentClass = current.opponentClass,
+                opponentClassOrigin = current.opponentClassOrigin,
                 wentFirst = current.wentFirst,
             ))
         } else if (current.deckCards.isEmpty() || current.playerClass == HsClass.UNKNOWN) {
@@ -134,19 +143,9 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
         val preferred = preferredOpponentIds()
         val id = allowed.firstOrNull { it in preferred } ?: allowed.first()
         update { state ->
-            val updated = state.addOpponentCard(id)
-            if (state.opponentClass == HsClass.UNKNOWN) updated.withOpponentClass(inferOpponentClass(updated, db)) else updated
+            state.addOpponentCard(id)
         }
     }
-
-    private fun inferOpponentClass(state: TrackerState, db: CardDatabase): HsClass =
-        state.opponentCards
-            .mapNotNull { id -> db.byDbfId(id)?.hsClass?.takeIf { it.isPlayable } }
-            .groupingBy { it }
-            .eachCount()
-            .filterValues { it >= 2 }
-            .maxByOrNull { it.value }
-            ?.key ?: HsClass.UNKNOWN
 
     private fun onFriendlyCardSeen(candidates: List<Int>, fromDeck: Boolean, db: CardDatabase) {
         val current = _state.value ?: return
@@ -218,6 +217,7 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
             draftActive = current.draftActive,
             autoTracked = current.autoTracked,
             opponentClass = current.opponentClass,
+            opponentClassOrigin = current.opponentClassOrigin,
             opponentCards = current.opponentCards,
             wentFirst = current.wentFirst,
             extraDraws = current.extraDraws.filter { it !in seenIds },
@@ -232,7 +232,7 @@ class TrackerController(private val clock: () -> Long = System::currentTimeMilli
         return state.copy(turn = current.turn)
     }
 
-    fun selectDeckForCurrentGame(deck: Deck, db: CardDatabase) {
+    @Synchronized fun selectDeckForCurrentGame(deck: Deck, db: CardDatabase) {
         selectedDeck = deck
         val current = _state.value
         setState(if (current == null) TrackerState.start(deck, clock()) else rebuildWithDeck(current, deck, db))

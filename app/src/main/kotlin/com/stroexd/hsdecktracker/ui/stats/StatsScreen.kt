@@ -395,7 +395,7 @@ private fun AddMatchDialog(decks: List<Deck>, onDismiss: () -> Unit, onSave: (Ma
                         format = deck?.format ?: GameFormat.STANDARD,
                         wentFirst = wentFirst,
                         source = MatchSource.MANUAL,
-                    ),
+                    ).withManualOpponentClass(opponent),
                 )
             }) { Text(stringResource(R.string.save)) }
         },

@@ -25,8 +25,11 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
 
     /** Explicitly chosen session scope, not a waiver of a failed broad search or a new protected read. */
     suspend fun reviewSavedCandidate(record: MatchRecord, previous: PostMatchDiscoveryResult,
+        sourceId: String, cards: Set<String>): PostMatchDiscoveryResult = reviewEvidence(EvidenceAdapters.tracker(record), previous, sourceId, cards)
+
+    suspend fun reviewEvidence(tracker: TrackerEvidenceInput, previous: PostMatchDiscoveryResult,
         sourceId: String, cards: Set<String>): PostMatchDiscoveryResult {
-        require(previous.matchId == record.id) { "Search belongs to another game" }
+        require(previous.matchId == tracker.id) { "Search belongs to another game" }
         val candidate = previous.candidates.single { it.sourceId == sourceId }
         val scope = candidate.sessions.toSet()
         require(scope.size in 1..2) { "Candidate has no bounded session scope" }
@@ -43,7 +46,7 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
         var documents = 0
         for (bundle in previous.bundles) {
             check()
-            require(repository.entries.value.any { it.id == bundle.collectionId && it.matchId == record.id }) {
+            require(repository.entries.value.any { it.id == bundle.collectionId && it.matchId == tracker.id }) {
                 "Saved search ownership changed"
             }
             val bytes = withContext(Dispatchers.IO) { bundle.file.readBytes() }
@@ -72,7 +75,6 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
             }
         }
         require(found.containsAll(scope)) { "Candidate sessions are not fully available in saved evidence" }
-        val tracker = EvidenceAdapters.tracker(AppJson.encodeToString(MatchRecord.serializer(), record).toByteArray())
         val evaluation = withContext(Dispatchers.Default) { FusionEvaluator.evaluate(tracker, powers, zone, cards, ::check) }
         val pairing = evaluation.discoveryDecision(true)
         val ids = pairing.candidates.map { it.powerSourceId }.toSet()
@@ -87,15 +89,20 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
 
     suspend fun search(record: MatchRecord, names: List<String>, cards: Set<String>,
         previous: PostMatchDiscoveryResult? = null,
+        snapshot: suspend (String, Long) -> PostMatchLogSnapshot.Snapshot): PostMatchDiscoveryResult =
+        searchEvidence(EvidenceAdapters.tracker(record), names, cards, previous, snapshot)
+
+    suspend fun searchEvidence(tracker: TrackerEvidenceInput, names: List<String>, cards: Set<String>,
+        previous: PostMatchDiscoveryResult? = null,
         snapshot: suspend (String, Long) -> PostMatchLogSnapshot.Snapshot): PostMatchDiscoveryResult {
-        require(previous == null || previous.matchId == record.id) { "Search belongs to another game" }
+        require(previous == null || previous.matchId == tracker.id) { "Search belongs to another game" }
         val caller = currentCoroutineContext()
         val start = elapsedMillis()
         fun check() {
             caller.ensureActive()
             if (elapsedMillis() - start >= FusionDiscoveryPolicy.DEADLINE_MILLIS) throw SearchLimit("60-second search deadline reached")
         }
-        val remainingSessions = previous?.pendingSessions ?: FusionDiscoveryPolicy.sessions(names, record.timestamp, zone)
+        val remainingSessions = previous?.pendingSessions ?: FusionDiscoveryPolicy.sessions(names, tracker.timestamp, zone)
         val batchSize = if (previous == null) FusionDiscoveryPolicy.INITIAL_BATCH_SIZE
             else FusionDiscoveryPolicy.EXPANSION_BATCH_SIZE
         val plan = remainingSessions.take(batchSize)
@@ -110,12 +117,11 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
         var documents = previous?.documents ?: 0
         // Reuse only the same immutable saved bundles; confirmation also rechecks their raw inputs.
         for (bundle in previous?.bundles.orEmpty()) {
-            require(repository.entries.value.any { it.id == bundle.collectionId && it.matchId == record.id }) { "Saved search ownership changed" }
+            require(repository.entries.value.any { it.id == bundle.collectionId && it.matchId == tracker.id }) { "Saved search ownership changed" }
             withContext(Dispatchers.IO) {
                 require(bundle.file.isFile && EvidenceAdapters.sha256(bundle.file.readBytes()) == bundle.sha256) { "Saved search evidence changed; start a new search" }
             }
         }
-        val tracker = EvidenceAdapters.tracker(AppJson.encodeToString(MatchRecord.serializer(), record).toByteArray())
         var lastEvaluation = FusionEvaluation(powers, previous?.pairing?.let(::listOf).orEmpty())
         for (session in plan) {
             var entry: LogCollectionEntry? = null
@@ -124,7 +130,7 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
                 searched += session
                 val remaining = FusionDiscoveryPolicy.MAX_RAW_BYTES - rawBytes
                 if (remaining <= 0) throw SearchLimit("64 MiB raw search limit reached")
-                entry = repository.begin(record.id)
+                entry = repository.begin(tracker.id)
                 val raw = snapshot(session, minOf(remaining, PostMatchLogSnapshot.MAX_BYTES))
                 require(raw.session == session) { "Snapshot session changed" }
                 require(FusionDiscoveryPolicy.permitsRawBytes(rawBytes, raw.sourceBytes)) { "Raw search byte limit exceeded" }
@@ -191,7 +197,7 @@ class PostMatchDiscovery(private val repository: PostMatchCollectionRepository, 
             DiscoveryCandidate(candidate.powerSourceId, label, candidate.reasons, candidate.rejectedReasons, aliases)
         }
         val pending = remainingSessions.filterNot { it in searched }
-        return PostMatchDiscoveryResult(record.id, bundles, pairing,
+        return PostMatchDiscoveryResult(tracker.id, bundles, pairing,
             (candidates + previous?.candidates.orEmpty()).distinctBy { it.sourceId },
             (notes + "Search scope: ${searched.size} sessions attempted; ${pending.size} ranked sessions remain. Unsearched sessions are not ruled out."
                 + "Inspected ${bundles.size} saved sessions; $rawBytes raw bytes; $documents decoded matches. No fusion or upload performed.").distinct(),

@@ -218,16 +218,17 @@ class FusionImporter(
         bundles: List<ByteArray>,
         trackerCardIds: Set<String> = emptySet(),
         confirmedSourceId: String? = null,
-    ): FusionImportResult = mutex.withLock {
-        repository.entries.value.firstOrNull { it.matchId == record.id && it.state == FusionImportState.FUSED_LOCAL }
+    ): FusionImportResult = importEvidence(EvidenceAdapters.tracker(record), bundles, trackerCardIds, confirmedSourceId)
+
+    suspend fun importEvidence(tracker: TrackerEvidenceInput, bundles: List<ByteArray>,
+        trackerCardIds: Set<String> = emptySet(), confirmedSourceId: String? = null): FusionImportResult = mutex.withLock {
+        repository.entries.value.firstOrNull { it.matchId == tracker.id && it.state == FusionImportState.FUSED_LOCAL }
             ?.let { return@withLock FusionImportResult(it, listOf(PostMatchPresentation.EXISTING_ARTIFACT_PRESERVED)) }
         require(bundles.isNotEmpty()) { "Select at least one exporter bundle" }
         val hashes = bundles.map(EvidenceAdapters::sha256).distinct().sorted()
-        repository.begin(record.id, hashes)
-        repository.transition(record.id, FusionImportState.PROCESSING)
+        repository.begin(tracker.id, hashes)
+        repository.transition(tracker.id, FusionImportState.PROCESSING)
         try {
-            val trackerBytes = AppJson.encodeToString(MatchRecord.serializer(), record).toByteArray()
-            val tracker = EvidenceAdapters.tracker(trackerBytes)
             val caller = kotlinx.coroutines.currentCoroutineContext()
             val parsed = bundles.map { EvidenceAdapters.exporterBundle(it) { caller.ensureActive() } }
             val diagnostics = parsed.flatMap { it.diagnostics }
@@ -242,7 +243,7 @@ class FusionImporter(
                 val guarded = if (pairing.status == PairingStatus.ACCEPTED) pairing.copy(
                     status = PairingStatus.PENDING, acceptedSourceId = null, reason = "Confirmed candidate changed; search again") else pairing
                 return@withLock FusionImportResult(
-                    repository.transition(record.id, FusionImportState.PENDING_PAIRING, pairing = guarded),
+                    repository.transition(tracker.id, FusionImportState.PENDING_PAIRING, pairing = guarded),
                     diagnostics,
                 )
             }
@@ -250,16 +251,16 @@ class FusionImporter(
             val artifact = repository.writeArtifact(fused)
             FusionImportResult(
                 repository.transition(
-                    record.id,
+                    tracker.id,
                     FusionImportState.FUSED_LOCAL,
                     pairing = pairing,
                     artifactFile = artifact,
-                    coverageWarnings = fused.diagnostics.filter { it.startsWith("Partial reconstruction:") } +
+                    coverageWarnings = (if (!tracker.endpointKnown) listOf("CAPTURE_ONLY_OUTCOME_UNKNOWN") else emptyList()) + fused.diagnostics.filter { it.startsWith("Partial reconstruction:") } +
                         if (fused.diagnostics.any { it.startsWith("Turn owner unresolved") })
                             listOf("Partial reconstruction: turn ownership or per-player indices remain unknown; see artifact diagnostics.")
                         else emptyList(),
-                    fusedRecordRevision = record.revision,
-                    fusedRecordResult = record.result,
+                    fusedRecordRevision = tracker.savedRecord?.revision,
+                    fusedRecordResult = tracker.result,
                 ),
                 diagnostics,
             )
@@ -268,7 +269,7 @@ class FusionImporter(
         } catch (error: Exception) {
             FusionImportResult(
                 repository.transition(
-                    record.id,
+                    tracker.id,
                     FusionImportState.FAILED,
                     error = error.message ?: error::class.simpleName ?: "Unknown fusion failure",
                 ),

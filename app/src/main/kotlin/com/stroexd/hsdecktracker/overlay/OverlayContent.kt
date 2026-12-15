@@ -213,6 +213,12 @@ internal fun OverlayContent(
             } else if (current == null) {
                 IdleHint(container)
             } else {
+                if (current.draftActive) Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                    if (container.requestActiveCoachFinish(current.draftId)) {
+                        actionsExpanded = false
+                        openAppPending = true
+                    }
+                }) { Text("Finish & export") }
                 TrackerPanel(
                     state = current,
                     db = cardState.db,

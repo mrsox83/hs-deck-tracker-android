@@ -21,7 +21,7 @@ data class FusionEvaluation(val powers: List<ReducedPowerMatch>, val decisions: 
 
 /** Shared non-writing evaluator: same controller, clock and continuation semantics as manual import. */
 object FusionEvaluator {
-    fun evaluate(tracker: TrackerEvidence, originals: List<ReducedPowerMatch>, zone: ZoneId,
+    fun evaluate(tracker: TrackerEvidenceInput, originals: List<ReducedPowerMatch>, zone: ZoneId,
         trackerCardIds: Set<String> = emptySet(), check: () -> Unit = {}): FusionEvaluation {
         val unique = originals.distinctBy { it.source.id }
         val representatives = CompletedMatchEquivalence.representatives(unique)

@@ -25,6 +25,24 @@ object PlayerHandExport {
     /** Report-only safety cap; larger originals remain available through the existing fusion export. */
     fun load(input: InputStream, maxBytes: Long = MAX_INPUT_BYTES, check: () -> Unit = {}): Artifact {
         require(maxBytes in 1..MAX_INPUT_BYTES)
+        val buffered = java.io.PushbackInputStream(input, 2)
+        check()
+        val first = buffered.read()
+        check()
+        val second = buffered.read()
+        if (second >= 0) buffered.unread(second)
+        if (first >= 0) buffered.unread(first)
+        if (first == 0x50 && second == 0x4b) {
+            val transport = FusionTransportIO.openZip(buffered, check)
+            require(transport.originalBytes <= maxBytes) { "Hand report input exceeds $maxBytes bytes; original fusion is unchanged" }
+            val artifact = loadJson(transport.openOriginalJson(), maxBytes, check)
+            check(artifact.sha256 == transport.originalSha256) { "Decoded evidence hash mismatch" }
+            return artifact
+        }
+        return loadJson(buffered, maxBytes, check)
+    }
+
+    private fun loadJson(input: InputStream, maxBytes: Long, check: () -> Unit): Artifact {
         val digest = MessageDigest.getInstance("SHA-256")
         var count = 0L
         var cancelled: CancellationException? = null

@@ -10,6 +10,7 @@ plugins {
 android {
     namespace = "com.stroexd.hsdecktracker"
     compileSdk = 36
+    testBuildType = "fusionTest"
 
     defaultConfig {
         applicationId = "com.stroexd.hsdecktracker"
@@ -18,6 +19,7 @@ android {
         // Release builds get both from the release workflow (see docs/RELEASING.md)
         versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 10500
         versionName = providers.gradleProperty("versionName").orNull ?: "1.5.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             // ML Kit and ONNX Runtime ship native libraries; real devices are ARM only. The x86_64 emulator needs -Pabis=x86_64
@@ -118,6 +120,9 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons.extended)
     debugImplementation(libs.compose.ui.tooling)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("junit:junit:4.13.2")
+    testImplementation("junit:junit:4.13.2")
 
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)

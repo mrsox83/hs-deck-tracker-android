@@ -116,6 +116,7 @@ class VisionGameTracker(
         private set
 
     private class Game(val startedAt: Long) {
+        val opponentConsensus = OpeningClassConsensus()
         var friendlyClass: HsClass? = null
         var opponentClass: HsClass? = null
 
@@ -156,7 +157,7 @@ class VisionGameTracker(
 
     private var game = Game(0)
 
-    fun onFrame(frame: OcrFrame): List<GameEvent> {
+    fun onFrame(frame: OcrFrame, freshOcr: Boolean = true): List<GameEvent> {
         val f = classify(frame)
         val now = frame.timestamp
         val events = mutableListOf<GameEvent>()
@@ -192,7 +193,7 @@ class VisionGameTracker(
                     f.isGameIntro || (f.mulliganSignal && mulliganCards(f).size >= 2) -> {
                         startGame(events, now)
                         phase = Phase.MULLIGAN
-                        onMulliganFrame(f, now, events)
+                        onMulliganFrame(f, now, events, freshOcr)
                     }
                     (phase == Phase.IDLE || sinceEnd > MID_GAME_AFTER_END_MILLIS) &&
                         buttonHistory.count { it } >= MID_GAME_FRAMES -> {
@@ -203,7 +204,7 @@ class VisionGameTracker(
                     }
                 }
             }
-            Phase.MULLIGAN -> onMulliganFrame(f, now, events)
+            Phase.MULLIGAN -> onMulliganFrame(f, now, events, freshOcr)
             Phase.PLAYING -> onPlayingFrame(f, now, events)
         }
         if (wasTracking || phase == Phase.PLAYING || phase == Phase.MULLIGAN) queueCoverage(f, now)
@@ -263,7 +264,9 @@ class VisionGameTracker(
             if (ScreenRegions.isPlayerLabel(line)) {
                 val cls = UiKeywords.heroClassLabel(line.text)
                 if (cls != null) {
-                    if (line.centerX < 0.5f) opponent = cls else friendly = cls
+                    if (line.centerX < 0.5f) {
+                        opponent = if (opponent != null && opponent != cls) HsClass.UNKNOWN else cls
+                    } else friendly = cls
                     labels += line
                     continue
                 }
@@ -352,8 +355,8 @@ class VisionGameTracker(
         }
     }
 
-    private fun updateClasses(f: FrameInfo, events: MutableList<GameEvent>) {
-        f.opponentClass?.takeIf { it != game.opponentClass }?.let {
+    private fun updateClasses(f: FrameInfo, now: Long, freshOcr: Boolean, events: MutableList<GameEvent>) {
+        game.opponentConsensus.observe(f.opponentClass, now, freshOcr)?.let {
             game.opponentClass = it
             events += GameEvent.ClassDetected(friendly = false, hsClass = it)
         }
@@ -363,8 +366,8 @@ class VisionGameTracker(
         }
     }
 
-    private fun onMulliganFrame(f: FrameInfo, now: Long, events: MutableList<GameEvent>) {
-        updateClasses(f, events)
+    private fun onMulliganFrame(f: FrameInfo, now: Long, events: MutableList<GameEvent>, freshOcr: Boolean) {
+        updateClasses(f, now, freshOcr, events)
         if (!game.mulliganConfirmed && now - game.startedAt in 0..MULLIGAN_TIMEOUT_MILLIS &&
             f.mulliganSignal && f.openingExtraCard && f.turn == null && !f.yourTurnBanner) {
             game.extraCardFrames = if (game.extraCardFrames > 0 && now > game.lastExtraCardAt &&

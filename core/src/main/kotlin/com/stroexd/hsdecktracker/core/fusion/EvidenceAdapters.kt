@@ -13,11 +13,24 @@ import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 data class TrackerEvidence(
-    val source: FusionSource,
+    override val source: FusionSource,
     val record: MatchRecord,
     /** Ingestion-only snapshot; copied/edited records must be ingested again before projection. */
-    internal val noteSnapshot: Pair<MatchRecord, UserNoteAnnotation>? = null,
-)
+    override val noteSnapshot: Pair<MatchRecord, UserNoteAnnotation>? = null,
+) : TrackerEvidenceInput {
+    override val id get() = record.id
+    override val timestamp get() = record.timestamp
+    override val endpointKnown = true
+    override val result get() = record.result
+    override val wentFirst get() = record.wentFirst
+    override val timeline get() = record.timeline
+    override val recognitionCoverage get() = record.recognitionCoverage
+    override val recognitionCoverageTruncated get() = record.recognitionCoverageTruncated
+    override val playerClass get() = record.playerClass
+    override val opponentClass get() = record.opponentClass
+    override val deckName get() = record.deckName
+    override val savedRecord get() = record
+}
 
 data class ExporterBundleEvidence(
     val artifactSha256: String,
@@ -27,6 +40,27 @@ data class ExporterBundleEvidence(
 )
 
 object EvidenceAdapters {
+    fun validateInput(input: TrackerEvidenceInput) {
+        input.captured?.let { capture ->
+            require(input is CapturedTrackerEvidence && input == captured(capture)) {
+                "Captured evidence no longer matches its original source bytes; reopen the preserved capture"
+            }
+        }
+    }
+    fun tracker(record: MatchRecord): TrackerEvidence = tracker(AppJson.encodeToString(MatchRecord.serializer(), record).toByteArray())
+
+    fun capturedBytes(capture: com.stroexd.hsdecktracker.core.data.PreservedCaptureFinish): ByteArray {
+        require(capture.state.draftActive && capture.stoppedAt >= capture.state.startedAt)
+        return AppJson.encodeToString(CapturedGameDocument.serializer(), CapturedGameDocument(
+            state = capture.state, captureStoppedAt = capture.stoppedAt)).toByteArray()
+    }
+
+    fun captured(capture: com.stroexd.hsdecktracker.core.data.PreservedCaptureFinish): CapturedTrackerEvidence {
+        val hash = sha256(capturedBytes(capture))
+        return CapturedTrackerEvidence(FusionSource("capture:$hash", hash, SourceType.ANDROID_TRACKER_JSON,
+            schema = "hs-captured-game/1", captureMethod = "screenshot-recognition-preserved-capture",
+            matchAlias = capture.state.draftId, complete = null), capture)
+    }
     fun tracker(bytes: ByteArray): TrackerEvidence {
         val hash = sha256(bytes)
         val record = AppJson.decodeFromString(MatchRecord.serializer(), bytes.toString(Charsets.UTF_8))

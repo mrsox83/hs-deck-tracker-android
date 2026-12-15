@@ -99,6 +99,7 @@ data class ScanProgress(
 )
 
 private sealed interface MatchJournalCommand {
+    data class Barrier(val completion: kotlinx.coroutines.CompletableDeferred<Unit>) : MatchJournalCommand
     data class Save(val state: TrackerState) : MatchJournalCommand
     data class Clear(val draftId: String) : MatchJournalCommand
     data class Commit(val record: MatchRecord, val clearDraft: Boolean) : MatchJournalCommand
@@ -157,6 +158,128 @@ class AppContainer(context: Context) {
     val cards = CardRepository(cacheDir, http)
     val meta = MetaRepository(cacheDir, http)
     val tracker = TrackerController()
+    private val stoppedCaptures = com.stroexd.hsdecktracker.core.data.StoppedCaptureRepository(dataDir)
+    val recognitionProducers = com.stroexd.hsdecktracker.core.vision.CaptureProducerRegistry()
+    fun latestStoppedCapture(): File? = stoppedCaptures.latest()
+
+    private val _activeCoachFinishTarget = MutableStateFlow<String?>(null)
+    val activeCoachFinishTarget = _activeCoachFinishTarget.asStateFlow()
+    private var activeFinishLease: Long? = null
+
+    @Synchronized fun requestActiveCoachFinish(draftId: String): Boolean {
+        if (_activeCoachFinishTarget.value != null) return _activeCoachFinishTarget.value == draftId
+        if (draftId.isBlank()) return false
+        activeFinishLease = recognitionProducers.acquireFinishLease()
+        _activeCoachFinishTarget.value = draftId
+        return true
+    }
+
+    @Synchronized fun closeActiveCoachFinish(draftId: String) {
+        if (_activeCoachFinishTarget.value != draftId) return
+        _activeCoachFinishTarget.value = null
+        activeFinishLease?.let(recognitionProducers::releaseFinishLease)
+        activeFinishLease = null
+    }
+
+    suspend fun latestActiveCoachFinish(): String? = withContext(Dispatchers.IO) { stoppedCaptures.latestFinishDraftId() }
+
+    private suspend fun awaitMatchJournal() {
+        val completion = kotlinx.coroutines.CompletableDeferred<Unit>()
+        matchJournalCommands.send(MatchJournalCommand.Barrier(completion))
+        kotlinx.coroutines.withTimeout(10_000) { completion.await() }
+    }
+
+    private val activeCaptureFinisher by lazy {
+        com.stroexd.hsdecktracker.core.fusion.ActiveCaptureFinisher(tracker,
+            preserve = { state -> withContext(Dispatchers.IO) { stoppedCaptures.preserve(state); Unit } },
+            preserveFinish = { state, time -> withContext(Dispatchers.IO) { stoppedCaptures.preserveFinish(state, time) } },
+            recover = { id -> withContext(Dispatchers.IO) { stoppedCaptures.finishFor(id) } },
+            stopProducers = {
+                try { kotlinx.coroutines.withTimeout(10_000) { recognitionProducers.stopAll() } }
+                catch (failure: kotlinx.coroutines.TimeoutCancellationException) {
+                    throw IllegalStateException("Recognition has not finished stopping. Capture retained; no log search started. Reopen and retry after shutdown.", failure)
+                }
+            },
+            settleJournal = { awaitMatchJournal() }, savedMatch = matches::get,
+            commit = { record ->
+                // Local commit only. Coach JSON/ZIP remains an explicit save-picker choice.
+                completedMatchCommitter.commit(record, transferEnabled = false)
+                checkNotNull(matches.get(record.id))
+            })
+    }
+
+    suspend fun prepareActiveCoachFinish(draftId: String): com.stroexd.hsdecktracker.core.fusion.ActiveCapturePreparation {
+        val lease = recognitionProducers.acquireFinishLease()
+        try { return activeCaptureFinisher.prepare(draftId) }
+        finally { recognitionProducers.releaseFinishLease(lease) }
+    }
+
+    suspend fun confirmActiveCoachResult(draftId: String, result: MatchResult): MatchRecord {
+        val lease = recognitionProducers.acquireFinishLease()
+        try { return activeCaptureFinisher.confirmKnownResult(draftId, result) }
+        finally { recognitionProducers.releaseFinishLease(lease) }
+    }
+
+    suspend fun activeCoachCaptureForTroubleshooting(draftId: String): File = withContext(Dispatchers.IO) {
+        stoppedCaptures.finishFor(draftId)?.let { stoppedCaptures.preserve(it.state) }
+            ?: checkNotNull(stoppedCaptures.snapshotFor(draftId)) { "No preserved snapshot for this capture; live capture was not cleared." }
+    }
+
+    /** Verify an immutable private snapshot before the existing stop callback clears the draft. */
+    suspend fun stopTrackingPreservingCapture(): File? {
+        var preserved: File? = null
+        tracker.state.value?.takeIf { it.draftActive }?.let { state ->
+            preserved = withContext(Dispatchers.IO) { stoppedCaptures.preserve(state) }
+        }
+        try { kotlinx.coroutines.withTimeout(10_000) { recognitionProducers.stopAll() } }
+        catch (failure: kotlinx.coroutines.TimeoutCancellationException) {
+            throw IllegalStateException("Recognition has not finished stopping. Capture retained; no log search started. Wait and retry or export troubleshooting.", failure)
+        }
+        com.stroexd.hsdecktracker.core.data.CaptureStopCoordinator.stop(tracker) { state ->
+            preserved = withContext(Dispatchers.IO) { stoppedCaptures.preserve(state) }
+        }
+        return preserved ?: withContext(Dispatchers.IO) { stoppedCaptures.latest() }
+    }
+
+    suspend fun prepareCoachExport(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput, zipped: Boolean): Pair<File, String> = withContext(Dispatchers.IO) {
+        val job = kotlinx.coroutines.currentCoroutineContext()
+        val originalFile = fusionImports.artifactForExport(record.id)
+        val original = originalFile.inputStream().use {
+            com.stroexd.hsdecktracker.core.fusion.FusionTransportIO.read(it, 32 * 1024 * 1024) { job.ensureActive() }
+        }
+        // Repository filename is its immutable logical fusion ID, not the tracker ID.
+        val entry = fusionImports.entries.value.single { it.matchId == record.id && it.state == FusionImportState.FUSED_LOCAL }
+        val prepared = com.stroexd.hsdecktracker.core.fusion.CoachEvidenceExport.prepare(original, originalFile.nameWithoutExtension) { job.ensureActive() }
+        val companion = record.savedRecord?.let { saved -> com.stroexd.hsdecktracker.core.fusion.CoachEvidenceExport.withSavedMatch(prepared, saved, entry) }
+            ?: prepared.copy(savedMatchConsistency = "CAPTURE_ONLY_OUTCOME_UNKNOWN", message = prepared.message + " Captured outcome and completion remain UNKNOWN; excluded from W/L statistics.")
+        job.ensureActive()
+        val bytes = if (zipped) com.stroexd.hsdecktracker.core.fusion.CoachEvidenceExport.zip(original, companion) { job.ensureActive() }
+            else com.stroexd.hsdecktracker.core.fusion.CoachEvidenceExport.json(original, companion) { job.ensureActive() }
+        val dir = File(appContext.cacheDir, "coach-export").apply { check(isDirectory || mkdirs()) }
+        val output = File.createTempFile("coach-", if (zipped) ".zip" else ".json", dir)
+        output.writeBytes(bytes)
+        output to com.stroexd.hsdecktracker.ui.stats.coachNotice(companion)
+
+    }
+
+
+    private fun input(record: MatchRecord) = com.stroexd.hsdecktracker.core.fusion.EvidenceAdapters.tracker(record)
+    suspend fun prepareCoachExport(record: MatchRecord, zipped: Boolean) = prepareCoachExport(input(record), zipped)
+    suspend fun collectPostMatchLogs(record: MatchRecord, sessions: List<String>, snapshot: suspend (String) -> PostMatchLogSnapshot.Snapshot) = collectPostMatchLogs(input(record), sessions, snapshot)
+    suspend fun retryCollectedLogs(record: MatchRecord, collectionId: String) = retryCollectedLogs(input(record), collectionId)
+    suspend fun discoverPostMatchLogs(record: MatchRecord, sessions: List<String>, snapshot: suspend (String, Long) -> PostMatchLogSnapshot.Snapshot, previous: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult? = null) = discoverPostMatchLogs(input(record), sessions, snapshot, previous)
+    suspend fun reviewDiscoveredCandidate(record: MatchRecord, result: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult, sourceId: String) = reviewDiscoveredCandidate(input(record), result, sourceId)
+    suspend fun exportFusedGameLogs(record: MatchRecord) = exportFusedGameLogs(input(record))
+    suspend fun confirmDiscoveredMatch(record: MatchRecord, result: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult) = confirmDiscoveredMatch(input(record), result)
+    suspend fun importFusionBundles(record: MatchRecord, bundles: List<ByteArray>, confirmedSourceId: String? = null) = importFusionBundles(input(record), bundles, confirmedSourceId)
+
+    suspend fun preservedCoachCaptures() = withContext(Dispatchers.IO) { stoppedCaptures.finishes() }
+    suspend fun exportCapturedGame(capture: com.stroexd.hsdecktracker.core.data.PreservedCaptureFinish): File = withContext(Dispatchers.IO) {
+        check(stoppedCaptures.finishFor(capture.state.draftId) == capture) { "Capture changed; reopen preserved evidence" }
+        val bytes = com.stroexd.hsdecktracker.core.fusion.EvidenceAdapters.capturedBytes(capture)
+        val dir = File(appContext.cacheDir, "capture-export").apply { check(isDirectory || mkdirs()) }
+        File.createTempFile("captured-", ".json", dir).also { it.writeBytes(bytes) }
+    }
 
     /** English names are always recognized too: many play with an English client. */
     private val cardsEnglish = CardRepository(cacheDir, http, withSetNames = false)
@@ -284,6 +407,7 @@ class AppContainer(context: Context) {
 
     private suspend fun processMatchJournalCommand(command: MatchJournalCommand) {
         when (command) {
+            is MatchJournalCommand.Barrier -> command.completion.complete(Unit)
             is MatchJournalCommand.Save -> activeMatchJournal.save(command.state)
             is MatchJournalCommand.Clear -> activeMatchJournal.clear(command.draftId)
             is MatchJournalCommand.Commit -> {
@@ -316,7 +440,7 @@ class AppContainer(context: Context) {
 
     /** Foreground manual pilot only. Reader is supplied by the explicit screen's lifecycle. */
     suspend fun collectPostMatchLogs(
-        record: MatchRecord,
+        record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput,
         sessions: List<String>,
         snapshot: suspend (String) -> PostMatchLogSnapshot.Snapshot,
     ): FusionImportResult {
@@ -346,7 +470,7 @@ class AppContainer(context: Context) {
         }
     }
 
-    suspend fun retryCollectedLogs(record: MatchRecord, collectionId: String): FusionImportResult {
+    suspend fun retryCollectedLogs(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput, collectionId: String): FusionImportResult {
         postMatchRecovery.await()
         val entry = postMatchCollections.entries.value.firstOrNull { it.id == collectionId && it.matchId == record.id }
             ?: error("No retained collection for this match")
@@ -364,7 +488,7 @@ class AppContainer(context: Context) {
         return importFusionBundles(record, listOf(bytes))
     }
 
-    suspend fun discoverPostMatchLogs(record: MatchRecord, sessions: List<String>,
+    suspend fun discoverPostMatchLogs(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput, sessions: List<String>,
         snapshot: suspend (String, Long) -> PostMatchLogSnapshot.Snapshot,
         previous: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult? = null): com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult {
         require(tracker.state.value?.draftActive != true) { "Finish or stop active tracking before searching logs" }
@@ -374,10 +498,10 @@ class AppContainer(context: Context) {
         postMatchRecovery.await()
         val ids = record.timeline.mapNotNull { it.cardId ?: it.dbfId?.let { id -> cards.db.byDbfId(id)?.id } }.toSet()
         return com.stroexd.hsdecktracker.core.fusion.PostMatchDiscovery(postMatchCollections, ZoneId.systemDefault())
-            .search(record, sessions, ids, previous, snapshot)
+            .searchEvidence(record, sessions, ids, previous, snapshot)
     }
 
-    suspend fun reviewDiscoveredCandidate(record: MatchRecord,
+    suspend fun reviewDiscoveredCandidate(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput,
         result: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult,
         sourceId: String): com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult {
         require(tracker.state.value?.draftActive != true) { "Stop active tracking before reviewing logs" }
@@ -387,10 +511,10 @@ class AppContainer(context: Context) {
         postMatchRecovery.await()
         val ids = record.timeline.mapNotNull { it.cardId ?: it.dbfId?.let { id -> cards.db.byDbfId(id)?.id } }.toSet()
         return com.stroexd.hsdecktracker.core.fusion.PostMatchDiscovery(postMatchCollections, ZoneId.systemDefault())
-            .reviewSavedCandidate(record, result, sourceId, ids)
+            .reviewEvidence(record, result, sourceId, ids)
     }
 
-    suspend fun exportFusedGameLogs(record: MatchRecord): File {
+    suspend fun exportFusedGameLogs(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput): File {
         postMatchRecovery.await()
         val artifact = withContext(Dispatchers.IO) {
             com.stroexd.hsdecktracker.core.fusion.FusionArtifactCodec.decode(fusionImports.artifactForExport(record.id).readText())
@@ -406,7 +530,7 @@ class AppContainer(context: Context) {
         return postMatchCollections.buildGameBundle(record.id, sessionHashes.toMap())
     }
 
-    suspend fun confirmDiscoveredMatch(record: MatchRecord,
+    suspend fun confirmDiscoveredMatch(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput,
         result: com.stroexd.hsdecktracker.core.fusion.PostMatchDiscoveryResult): FusionImportResult {
         require(result.matchId == record.id && result.pairing.status == com.stroexd.hsdecktracker.core.fusion.PairingStatus.ACCEPTED) {
             "No supported discovery candidate to confirm"
@@ -418,22 +542,22 @@ class AppContainer(context: Context) {
                 "Discovery collection ownership changed"
             }
             val file = postMatchCollections.buildBundle(bundle.collectionId) { caller.ensureActive(); false }
-            withContext(Dispatchers.IO) { file.readBytes() }.also {
+            withContext(Dispatchers.IO) { file.readBytes().also {
                 require(com.stroexd.hsdecktracker.core.fusion.EvidenceAdapters.sha256(it) == bundle.sha256) {
                     "Saved search evidence changed; search again"
                 }
-            }
+            } }
         }
         return importFusionBundles(record, bytes, checkNotNull(result.pairing.acceptedSourceId))
     }
 
-    suspend fun importFusionBundles(record: MatchRecord, bundles: List<ByteArray>, confirmedSourceId: String? = null): FusionImportResult =
+    suspend fun importFusionBundles(record: com.stroexd.hsdecktracker.core.fusion.TrackerEvidenceInput, bundles: List<ByteArray>, confirmedSourceId: String? = null): FusionImportResult =
         withContext(Dispatchers.Default) {
             fusionRecovery.await()
             val trackerCardIds = record.timeline.mapNotNull { event ->
                 event.cardId ?: event.dbfId?.let { cards.db.byDbfId(it)?.id }
             }.toSet()
-            fusionImporter.import(record, bundles, trackerCardIds, confirmedSourceId)
+            fusionImporter.importEvidence(record, bundles, trackerCardIds, confirmedSourceId)
         }
 
     suspend fun recordFusionAccessFailure(matchId: String, error: Throwable) {
@@ -547,7 +671,7 @@ class AppContainer(context: Context) {
         }
         val vision = visionTracker ?: VisionGameTracker(index, contextProvider = ::recognitionContext).also { visionTracker = it }
         vision.decisionLog = notes?.let { list -> { note: String -> list += note } }
-        val events = vision.onFrame(frame)
+        val events = vision.onFrame(frame, freshOcr = !reused)
         var coverage = vision.takeCoverageObservation()
         events.forEach { event ->
             if (event is GameEvent.GameEnded) {

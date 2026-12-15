@@ -139,7 +139,11 @@ fun rememberTrackingStarter(launchGame: Boolean = true): () -> Unit {
     }
 
     return remember(context, proceed) {
-        {
+        startTracking@{
+            if (!context.appContainer.recognitionProducers.resumeForUser()) {
+                context.toast("Recognition is still stopping. Wait before starting again.")
+                return@startTracking
+            }
             if (background) {
                 if (!OverlayLauncher.launchHearthstone(context)) context.toast(context.getString(R.string.hearthstone_not_installed))
             } else if (!OverlayLauncher.canDrawOverlays(context)) {

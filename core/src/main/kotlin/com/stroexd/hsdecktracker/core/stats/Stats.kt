@@ -2,6 +2,7 @@ package com.stroexd.hsdecktracker.core.stats
 
 import com.stroexd.hsdecktracker.core.cards.GameFormat
 import com.stroexd.hsdecktracker.core.cards.HsClass
+import com.stroexd.hsdecktracker.core.cards.OpponentClassOrigin
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.UUID
@@ -84,7 +85,11 @@ data class MatchRecord(
     /** Observable OCR/capture coverage, not a claim that every gameplay action was recognized. */
     val recognitionCoverage: List<RecognitionCoverageInterval> = emptyList(),
     val recognitionCoverageTruncated: Boolean = false,
-)
+    val opponentClassOrigin: OpponentClassOrigin = OpponentClassOrigin.LEGACY_UNSPECIFIED,
+) {
+    fun withManualOpponentClass(cls: HsClass): MatchRecord =
+        copy(opponentClass = cls, opponentClassOrigin = OpponentClassOrigin.MANUAL)
+}
 
 data class WinRate(val wins: Int = 0, val losses: Int = 0, val draws: Int = 0) {
     val games: Int get() = wins + losses + draws

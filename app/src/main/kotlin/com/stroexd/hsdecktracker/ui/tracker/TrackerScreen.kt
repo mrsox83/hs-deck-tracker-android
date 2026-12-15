@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -17,6 +18,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Style
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -64,12 +67,34 @@ fun TrackerScreen(navController: NavHostController) {
     val startOverlay = rememberTrackingStarter()
     val background = rememberBackgroundTracking()
     var showBackgroundSetup by remember { mutableStateOf(false) }
+    var preservedFinishes by remember { mutableStateOf(emptyList<com.stroexd.hsdecktracker.core.data.PreservedCaptureFinish>()) }
+    var showPreserved by remember { mutableStateOf(false) }
+    var finishRecoveryError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state?.draftId) {
+        try { preservedFinishes = container.preservedCoachCaptures(); finishRecoveryError = null }
+        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (failure: Exception) {
+            preservedFinishes = emptyList()
+            finishRecoveryError = "Preserved finish could not be opened. Keep existing evidence and use game-log troubleshooting; nothing was cleared."
+        }
+    }
     LaunchedEffect(background) {
         if (background) showBackgroundSetup = false
     }
     if (showBackgroundSetup) {
         BackgroundSetupDialog(onDismiss = { showBackgroundSetup = false }, onUseScreenSharing = startOverlay)
     }
+    if (showPreserved) AlertDialog(onDismissRequest = { showPreserved = false },
+        title = { Text("Preserved captures") }, text = {
+            LazyColumn(Modifier.heightIn(max = 440.dp)) {
+                items(preservedFinishes, key = { it.state.draftId }) { capture ->
+                    Button(modifier = Modifier.fillMaxWidth(), enabled = state?.draftActive != true || state?.draftId == capture.state.draftId, onClick = {
+                        showPreserved = false
+                        container.requestActiveCoachFinish(capture.state.draftId)
+                    }) { Text("${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(capture.stoppedAt))} • ${capture.state.draftId.takeLast(8)} • outcome Unknown") }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { showPreserved = false }) { Text("Close") } })
 
     Scaffold(
         topBar = {
@@ -81,6 +106,7 @@ fun TrackerScreen(navController: NavHostController) {
                     }
                 },
                 actions = {
+                    if (state != null && preservedFinishes.isNotEmpty()) TextButton(onClick = { showPreserved = true }) { Text("Captures (${preservedFinishes.size})") }
                     IconButton(onClick = { startOverlay() }) { Icon(Icons.Filled.Layers, contentDescription = stringResource(R.string.show_as_overlay)) }
                     IconButton(onClick = { showBackgroundSetup = true }) {
                         Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = stringResource(R.string.background_setup_title))
@@ -98,6 +124,12 @@ fun TrackerScreen(navController: NavHostController) {
         val current = state
         if (current == null) {
             LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 24.dp)) {
+                finishRecoveryError?.let { reason -> item { Text(reason, Modifier.padding(16.dp)) } }
+                if (preservedFinishes.isNotEmpty()) item {
+                    Button(modifier = Modifier.fillMaxWidth().padding(16.dp), onClick = {
+                        showPreserved = true
+                    }) { Text("Preserved captures (${preservedFinishes.size})") }
+                }
                 item {
                     val needsSetup = !background && BackgroundTracker.isSupported
                     EmptyState(
@@ -162,8 +194,11 @@ fun TrackerScreen(navController: NavHostController) {
             }
             return@Scaffold
         }
-        val predictions = container.predictOpponent(current, metaState)
+        val predictions = remember(current.format, current.opponentClass, current.opponentCards, metaState) { container.predictOpponent(current, metaState) }
         Column(Modifier.fillMaxSize().padding(padding)) {
+            if (current.draftActive) Button(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), onClick = {
+                container.requestActiveCoachFinish(current.draftId)
+            }) { Text("Finish & export") }
             TrackerPanel(
                 state = current,
                 db = cardState.db,

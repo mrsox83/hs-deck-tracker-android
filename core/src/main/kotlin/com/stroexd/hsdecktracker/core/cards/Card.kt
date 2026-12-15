@@ -77,7 +77,7 @@ data class Card(
 
 private val tagRegex = Regex("<[^>]+>")
 private val variableRegex = Regex("[$#](\\d+)")
-private val refTagRegex = Regex("\\{\\d+}")
+private val refTagRegex = Regex("\\{\\d+\\}")
 
 fun cleanCardText(raw: String): String = raw
     .replace("[x]", "")
