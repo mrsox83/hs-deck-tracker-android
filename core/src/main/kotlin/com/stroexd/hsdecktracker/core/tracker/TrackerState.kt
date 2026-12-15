@@ -2,6 +2,7 @@ package com.stroexd.hsdecktracker.core.tracker
 
 import com.stroexd.hsdecktracker.core.cards.GameFormat
 import com.stroexd.hsdecktracker.core.cards.HsClass
+import com.stroexd.hsdecktracker.core.cards.OpponentClassOrigin
 import com.stroexd.hsdecktracker.core.deck.Deck
 import com.stroexd.hsdecktracker.core.stats.DrawOdds
 import com.stroexd.hsdecktracker.core.stats.MatchRecord
@@ -35,6 +36,7 @@ data class TrackerState(
     val timeline: List<TimelineEvent> = emptyList(),
     val recognitionCoverage: List<RecognitionCoverageInterval> = emptyList(),
     val recognitionCoverageTruncated: Boolean = false,
+    val opponentClassOrigin: OpponentClassOrigin = OpponentClassOrigin.LEGACY_UNSPECIFIED,
 ) {
     val initialCount: Int get() = deckCards.values.sum()
     val remainingCount: Int get() = remaining.values.sum()
@@ -109,7 +111,12 @@ data class TrackerState(
         )
     }
 
-    fun withOpponentClass(cls: HsClass): TrackerState = copy(opponentClass = cls)
+    fun withOpponentClass(cls: HsClass): TrackerState = copy(opponentClass = cls, opponentClassOrigin = OpponentClassOrigin.MANUAL)
+
+    fun withDetectedOpponentClass(cls: HsClass): TrackerState =
+        if (opponentClassOrigin == OpponentClassOrigin.MANUAL ||
+            opponentClassOrigin == OpponentClassOrigin.LEGACY_UNSPECIFIED && opponentClass.isPlayable) this
+        else copy(opponentClass = cls, opponentClassOrigin = OpponentClassOrigin.AUTOMATIC)
 
     fun nextTurn(): TrackerState = copy(turn = turn + 1)
 
@@ -167,6 +174,7 @@ data class TrackerState(
         drawHistory = emptyList(),
         extraDraws = emptyList(),
         opponentClass = HsClass.UNKNOWN,
+        opponentClassOrigin = OpponentClassOrigin.LEGACY_UNSPECIFIED,
         opponentCards = emptyList(),
         turn = 1,
         wentFirst = null,
@@ -188,6 +196,7 @@ data class TrackerState(
         deckName = deckName,
         playerClass = playerClass,
         opponentClass = opponentClass,
+        opponentClassOrigin = opponentClassOrigin,
         result = result,
         format = format,
         wentFirst = wentFirst,

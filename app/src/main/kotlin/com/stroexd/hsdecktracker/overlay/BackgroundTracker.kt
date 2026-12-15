@@ -50,7 +50,10 @@ class BackgroundTracker : AccessibilityService() {
     }
 
     private fun setHearthstoneInFront(inFront: Boolean) {
-        if (inFront == hearthstoneInFront) return
+        if (inFront == hearthstoneInFront) {
+            if (inFront && recognizer == null) startSession()
+            return
+        }
         hearthstoneInFront = inFront
         if (inFront) {
             handler.removeCallbacks(endSession)
@@ -64,7 +67,7 @@ class BackgroundTracker : AccessibilityService() {
 
     private fun startSession() {
         val container = appContainer
-        if (!isSupported || !container.settings.value.backgroundTracking) {
+        if (!isSupported || !container.settings.value.backgroundTracking || !container.recognitionProducers.acceptsNewProducers()) {
             stopSession()
             return
         }
@@ -78,7 +81,9 @@ class BackgroundTracker : AccessibilityService() {
                 AccessibilityScreenshotSource(this),
                 maskProvider = { window.bounds },
                 isActive = { hearthstoneInFront },
-                onStopped = { handler.post { recognizer = null } },
+                onStopped = { stopped -> handler.post {
+                    if (recognizer === stopped) { recognizer = null; overlay?.destroy(); overlay = null }
+                } },
             )
         }
     }

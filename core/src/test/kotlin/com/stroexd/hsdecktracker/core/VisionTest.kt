@@ -145,7 +145,9 @@ class VisionTest {
                 line("ОХОТНИК НА ДЕМОНОВ", screenX(0.315f), 0.71f, h = 0.02f, w = 0.2f),
                 line("РАЗБОЙНИК", screenX(0.69f), 0.71f, h = 0.02f),
             )
-            val events = VisionGameTracker(index).onFrame(frame(opening).copy(aspect = aspect))
+            val tracker = VisionGameTracker(index)
+            val events = tracker.onFrame(frame(opening).copy(aspect = aspect)) +
+                tracker.onFrame(frame(opening).copy(aspect = aspect))
             assertTrue(events.contains(GameEvent.ClassDetected(false, HsClass.DEMONHUNTER)))
             assertTrue(events.contains(GameEvent.ClassDetected(true, HsClass.ROGUE)))
         }
@@ -268,7 +270,6 @@ class VisionTest {
         assertEquals(
             listOf(
                 GameEvent.GameStarted,
-                GameEvent.ClassDetected(friendly = false, hsClass = HsClass.DEMONHUNTER),
                 GameEvent.ClassDetected(friendly = true, hsClass = HsClass.ROGUE),
             ),
             events,
@@ -321,7 +322,6 @@ class VisionTest {
         assertEquals(
             listOf(
                 GameEvent.GameStarted,
-                GameEvent.ClassDetected(friendly = false, hsClass = HsClass.DEMONHUNTER),
                 GameEvent.ClassDetected(friendly = true, hsClass = HsClass.ROGUE),
             ),
             events,
@@ -529,13 +529,13 @@ class VisionTest {
     }
 
     @Test
-    fun opponentClassFromCardsNeedsTwoMatches() {
+    fun opponentClassRemainsUnknownAfterTwoClassCards() {
         val controller = TrackerController(clock = { 0L })
         controller.onGameEvent(GameEvent.GameStarted, db)
         controller.onGameEvent(GameEvent.OpponentCardSeen(listOf(102)), db)
         assertEquals(HsClass.UNKNOWN, controller.state.value?.opponentClass)
         controller.onGameEvent(GameEvent.OpponentCardSeen(listOf(105)), db)
-        assertEquals(HsClass.ROGUE, controller.state.value?.opponentClass)
+        assertEquals(HsClass.UNKNOWN, controller.state.value?.opponentClass)
     }
 
     @Test

@@ -21,10 +21,13 @@ import com.stroexd.hsdecktracker.core.vision.PaddleOcr
 import com.stroexd.hsdecktracker.core.vision.CaptureDiagnosticKind
 import com.stroexd.hsdecktracker.core.vision.captureSkipReason
 import com.stroexd.hsdecktracker.core.vision.projectionProcessingSkipReason
+import com.stroexd.hsdecktracker.core.vision.OcrReuseContext
+import com.stroexd.hsdecktracker.core.vision.OcrReuseContextGate
+import com.stroexd.hsdecktracker.core.vision.ScreenBox
+import com.stroexd.hsdecktracker.core.vision.areOcrFingerprintsSimilar
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlin.math.min
 
 data class CapturePacing(val intervalMillis: Long, val maxReuseMillis: Long)
@@ -34,9 +37,10 @@ fun Context.startScreenRecognition(
     source: FrameSource,
     maskProvider: () -> Rect?,
     isActive: () -> Boolean = { true },
-    onStopped: () -> Unit = {},
-): ScreenRecognizer {
+    onStopped: (ScreenRecognizer) -> Unit = {},
+): ScreenRecognizer? {
     val container = appContainer
+    val producerToken = container.recognitionProducers.reserve() ?: return null
     val session = container.onRecognitionStarted(when (source) {
         is MediaProjectionSource -> "media_projection"
         is AccessibilityScreenshotSource -> "accessibility_screenshot"
@@ -53,7 +57,8 @@ fun Context.startScreenRecognition(
                 "selectionModeUnknown" to 1L))
         }
     }
-    val recognizer = ScreenRecognizer(
+    lateinit var recognizer: ScreenRecognizer
+    recognizer = ScreenRecognizer(
         context = this,
         source = source,
         isActive = isActive,
@@ -76,9 +81,11 @@ fun Context.startScreenRecognition(
             }
         },
         onStopped = {
-            if (container.onRecognitionStopped(session)) onStopped()
+            try { container.onRecognitionStopped(session); onStopped(recognizer) }
+            finally { container.recognitionProducers.finished(producerToken) }
         },
     )
+    container.recognitionProducers.bind(producerToken, recognizer)
     recognizer.start()
     return recognizer
 }
@@ -100,7 +107,10 @@ class ScreenRecognizer(
     private val onStopped: () -> Unit,
     private val onDiagnostic: (CaptureDiagnosticKind, Map<String, Long>) -> Unit = { _, _ -> },
     private val diagnosticsEnabled: () -> Boolean = { false },
-) {
+) : com.stroexd.hsdecktracker.core.vision.CaptureProducer {
+    private val stoppedCompletion = kotlinx.coroutines.CompletableDeferred<Unit>()
+    override fun requestStop() = stop()
+    override suspend fun awaitStopped() = stoppedCompletion.await()
     private var captureId = 0L
     private val sourceCode = when (source) { is MediaProjectionSource -> 1L; is AccessibilityScreenshotSource -> 2L; else -> 0L }
     private fun report(kind: CaptureDiagnosticKind, values: Map<String, Long> = emptyMap()) {
@@ -123,11 +133,13 @@ class ScreenRecognizer(
     private var lastPrint: IntArray? = null
     private var lastLines: List<OcrLine>? = null
     private var lastOcrAt = 0L
+    private val reuseContext = OcrReuseContextGate()
 
     private val captureTask = Runnable { capture() }
 
     fun start() {
         handler.post {
+            if (stopped.get()) return@post
             source.setDiagnosticListener { kind, values -> report(kind, values) }
             val started = runCatching { source.start(handler) { stop() } }.isSuccess
             if (!started) report(CaptureDiagnosticKind.SOURCE_STOP, mapOf("startFailed" to 1L))
@@ -140,14 +152,19 @@ class ScreenRecognizer(
         handler.post {
             report(CaptureDiagnosticKind.STOPPED)
             handler.removeCallbacks(captureTask)
-            runCatching { source.stop() }
+            val sourceStopped = runCatching { source.stop() }.isSuccess
             worker.execute {
-                runCatching { recognizer.close() }
-                runCatching { paddle?.close() }
+                try {
+                    runCatching { recognizer.close() }
+                    runCatching { paddle?.close() }
+                    if (sourceStopped) onStopped()
+                } finally {
+                    if (sourceStopped) stoppedCompletion.complete(Unit)
+                    else stoppedCompletion.completeExceptionally(IllegalStateException("Recognition source shutdown was not confirmed. Capture retained; use system stop or restart the app before retrying."))
+                }
             }
             worker.shutdown()
             thread.quitSafely()
-            onStopped()
         }
     }
 
@@ -202,6 +219,7 @@ class ScreenRecognizer(
         val rawMask = maskProvider()
         val processingSkip = if (sourceCode == 1L) projectionProcessingSkipReason(width, height, realWidth, realHeight, rawMask != null) else null
         if (processingSkip != null) {
+            reuseContext.invalidate()
             // Captured pixels were delivered, but interpreting a mask in another coordinate domain is unproven.
             // Keep numeric evidence; do not fabricate empty OCR or game observations for this frame.
             report(CaptureDiagnosticKind.SKIPPED, mapOf("reasonCode" to processingSkip.toLong(), "processingSkipped" to 1L,
@@ -212,6 +230,9 @@ class ScreenRecognizer(
             return
         }
         val mask = rawMask?.let { scaleMask(it, width, height, realWidth, realHeight) }
+        val context = OcrReuseContext(width, height, bitmap.width, bitmap.height, realWidth, realHeight,
+            mask?.let { ScreenBox(it.left, it.top, it.right, it.bottom) })
+        val compatibleOcrContext = reuseContext.observe(context)
         report(CaptureDiagnosticKind.VIEWPORT, mapOf("realWidth" to realWidth.toLong(), "realHeight" to realHeight.toLong(),
             "contentWidth" to width.toLong(), "contentHeight" to height.toLong(), "bitmapWidth" to bitmap.width.toLong(),
             "bitmapHeight" to bitmap.height.toLong(), "maskLeft" to (mask?.left?.toLong() ?: -1L),
@@ -222,6 +243,7 @@ class ScreenRecognizer(
         val print = try {
             fingerprint(capture, mask)
         } catch (e: Exception) {
+            reuseContext.invalidate()
             report(CaptureDiagnosticKind.FINGERPRINT_FAILED)
             scheduleNext()
             return
@@ -237,7 +259,7 @@ class ScreenRecognizer(
                 "brightnessRange" to ((sampled.maxOrNull() ?: 0) - (sampled.minOrNull() ?: 0)).toLong()))
         }
         val ocrStarted = SystemClock.elapsedRealtime()
-        if (previousLines != null && previousPrint != null && now - lastOcrAt < pacing().maxReuseMillis && isSimilar(print, previousPrint)) {
+        if (compatibleOcrContext && previousLines != null && previousPrint != null && now - lastOcrAt < pacing().maxReuseMillis && areOcrFingerprintsSimilar(print, previousPrint)) {
             val frame = OcrFrame(System.currentTimeMillis(), previousLines, aspect)
             report(CaptureDiagnosticKind.OCR_REUSED, mapOf("ocrAgeMillis" to now - lastOcrAt,
                 "lineCount" to previousLines.size.toLong(), "frameTimestampMillis" to frame.timestamp))
@@ -247,6 +269,7 @@ class ScreenRecognizer(
             }
             return
         }
+        val ocrTicket = reuseContext.beginFreshOcr(context)
         report(CaptureDiagnosticKind.OCR_START, mapOf("engine" to if (cyrillic() && !paddleFailed) 2L else 1L))
         if (cyrillic() && !paddleFailed) {
             listenerExecutor.execute {
@@ -257,9 +280,11 @@ class ScreenRecognizer(
                 if (frame != null) runCatching { onFrame(frame, bitmap, width, height, false) }
                 handler.post {
                     if (frame != null) {
-                        lastLines = frame.lines
-                        lastPrint = print
-                        lastOcrAt = now
+                        reuseContext.freshOcrSucceeded(ocrTicket) {
+                            lastLines = frame.lines
+                            lastPrint = print
+                            lastOcrAt = now
+                        }
                     }
                     scheduleNext()
                 }
@@ -273,9 +298,11 @@ class ScreenRecognizer(
                     "lineCount" to frame.lines.size.toLong(), "frameTimestampMillis" to frame.timestamp))
                 runCatching { onFrame(frame, bitmap, width, height, false) }
                 handler.post {
-                    lastLines = frame.lines
-                    lastPrint = print
-                    lastOcrAt = now
+                    reuseContext.freshOcrSucceeded(ocrTicket) {
+                        lastLines = frame.lines
+                        lastPrint = print
+                        lastOcrAt = now
+                    }
                     scheduleNext()
                 }
             }
@@ -336,16 +363,6 @@ class ScreenRecognizer(
         return result
     }
 
-    private fun isSimilar(a: IntArray, b: IntArray): Boolean {
-        if (a.size != b.size) return false
-        var changed = 0
-        for (i in a.indices) {
-            if (a[i] < 0 || b[i] < 0) continue
-            if (abs(a[i] - b[i]) > CELL_THRESHOLD && ++changed > MAX_CHANGED_CELLS) return false
-        }
-        return true
-    }
-
     private fun scaleMask(mask: Rect, frameWidth: Int, frameHeight: Int, realWidth: Int, realHeight: Int): Rect {
         val sx = frameWidth.toFloat() / realWidth
         val sy = frameHeight.toFloat() / realHeight
@@ -378,7 +395,5 @@ class ScreenRecognizer(
         const val INACTIVE_CHECK_MS = 3_000L
         const val GRID_X = 48
         const val GRID_Y = 27
-        const val CELL_THRESHOLD = 20
-        const val MAX_CHANGED_CELLS = 6
     }
 }

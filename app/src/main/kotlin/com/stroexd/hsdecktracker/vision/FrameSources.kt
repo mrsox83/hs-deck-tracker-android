@@ -35,6 +35,7 @@ interface FrameSource {
 
     fun capture(onCapture: (Capture?) -> Unit)
 
+    /** Callers treat normal return as acknowledgement: propagate any cleanup failure. */
     fun stop()
 }
 
@@ -55,7 +56,23 @@ fun realDisplaySize(context: Context): Pair<Int, Int> {
  * Screen sharing. The virtual display is only attached while a frame is taken instead of rendering 60+ frames a
  * second; devices where re-attaching doesn't deliver frames fall back to staying attached.
  */
-class MediaProjectionSource(private val context: Context, private val projection: MediaProjection) : FrameSource {
+internal data class ProjectionShutdownActions(val releaseDisplay: () -> Unit, val closeReader: () -> Unit,
+    val stopProjection: () -> Unit)
+
+internal enum class ProjectionShutdownStage { VIRTUAL_DISPLAY_RELEASE, IMAGE_READER_CLOSE, PROJECTION_STOP, PENDING_CALLBACK }
+internal class ProjectionShutdownFailure(val failedStages: List<ProjectionShutdownStage>) :
+    IllegalStateException("MediaProjection shutdown unconfirmed: ${failedStages.joinToString()}")
+
+class MediaProjectionSource private constructor(private val contextProvider: () -> Context,
+    private val projectionProvider: () -> MediaProjection, private val shutdownActions: ProjectionShutdownActions?) : FrameSource {
+    constructor(context: Context, projection: MediaProjection) : this({ context }, { projection }, null)
+    /** Adapter-boundary tests substitute platform operations, never the FrameSource.stop implementation. */
+    internal constructor(actions: ProjectionShutdownActions) : this(
+        { error("Shutdown-only adapter has no capture context") },
+        { error("Shutdown-only adapter has no capture projection") }, actions)
+    private val context: Context get() = contextProvider()
+    private val projection: MediaProjection get() = projectionProvider()
+    private var shutdownSucceeded = false
     private val contentGeometry = ProjectionGeometry()
     override fun currentContentGeometry(nowElapsedMillis: Long) = contentGeometry.current(nowElapsedMillis)
     private var diagnosticListener: ((CaptureDiagnosticKind, Map<String, Long>) -> Unit)? = null
@@ -192,16 +209,34 @@ class MediaProjectionSource(private val context: Context, private val projection
     }
 
     override fun stop() {
+        if (shutdownSucceeded) return
         contentGeometry.stop()
         reportImageCounters()
         val callback = requests.take()
-        runCatching { virtualDisplay?.release() }
-        runCatching { reader?.close() }
-        virtualDisplay = null
-        reader = null
+        val failed = mutableListOf<ProjectionShutdownStage>()
+        fun attempt(stage: ProjectionShutdownStage, operation: () -> Unit) {
+            if (runCatching(operation).isFailure) failed += stage
+        }
+        // Always try every platform cleanup. Keep failed handles, and propagate failure
+        // so ScreenRecognizer cannot acknowledge shutdown or clear the live capture.
+        attempt(ProjectionShutdownStage.VIRTUAL_DISPLAY_RELEASE) {
+            if (shutdownActions != null) shutdownActions.releaseDisplay() else virtualDisplay?.release()
+            virtualDisplay = null
+        }
+        attempt(ProjectionShutdownStage.IMAGE_READER_CLOSE) {
+            if (shutdownActions != null) shutdownActions.closeReader() else reader?.close()
+            reader = null
+        }
         bitmap = null
-        runCatching { projection.stop() }
-        callback?.invoke(null)
+        attempt(ProjectionShutdownStage.PROJECTION_STOP) {
+            if (shutdownActions != null) shutdownActions.stopProjection() else projection.stop()
+        }
+        attempt(ProjectionShutdownStage.PENDING_CALLBACK) { callback?.invoke(null) }
+        if (failed.isNotEmpty()) {
+            report(CaptureDiagnosticKind.SOURCE_STOP, mapOf("shutdownFailed" to 1L))
+            throw ProjectionShutdownFailure(failed.toList())
+        }
+        shutdownSucceeded = true
     }
 
     private fun onTimeout(): Boolean {

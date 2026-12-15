@@ -8,17 +8,18 @@ const val ANDROID_FUSION_VERSION = "android-r3/9"
 
 object FusionCoordinator {
     fun assemble(
-        tracker: TrackerEvidence,
+        tracker: TrackerEvidenceInput,
         powerMatches: List<ReducedPowerMatch>,
         pairing: PairingDecision,
         fusionVersion: String = OFFLINE_FUSION_VERSION,
     ): FusedMatch {
+        EvidenceAdapters.validateInput(tracker)
         val uniquePower = powerMatches.distinctBy { it.source.id }.sortedBy { it.source.id }
         val accepted = uniquePower.singleOrNull { it.source.id == pairing.acceptedSourceId }
         val sources = mergeSources(listOf(tracker.source) + powerMatches.map { it.source })
-        val trackerId = tracker.record.id
+        val trackerId = tracker.id
         val userNote = tracker.noteSnapshot?.let { (ingestedRecord, note) ->
-            require(ingestedRecord == tracker.record &&
+            require(ingestedRecord == tracker.savedRecord &&
                 note.trackerRevision == ingestedRecord.revision && note.trackerMatchId == ingestedRecord.id &&
                 tracker.source.type == SourceType.ANDROID_TRACKER_JSON &&
                 tracker.source.id == "tracker:${note.trackerSha256}" &&
@@ -64,10 +65,11 @@ object FusionCoordinator {
             entityEpochs = accepted?.entityEpochs.orEmpty(),
             trackerTimeline = TrackerTimelineSummary(
                 sourceId = tracker.source.id,
-                events = tracker.record.timeline.toList(),
+                events = tracker.timeline.toList(),
                 evidence = EvidenceRef(tracker.source.id, jsonPointer = "/timeline", rule = "tracker-timeline-summary/1"),
             ),
             diagnostics = accepted?.diagnostics.orEmpty() + trackerCoverageDiagnostics + powerCoverageWarnings + equivalenceDiagnostics +
+                (if (!tracker.endpointKnown) listOf("CAPTURE_ONLY: outcome UNKNOWN; completion UNKNOWN; capture stop is not game-end evidence; not eligible for W/L statistics.") else emptyList()) +
                 "Logical match identity: tracker-record/1; selected evidence and saved-result revisions do not create another game identity.",
             continuations = listOfNotNull(accepted?.continuation),
             userNote = userNote,
@@ -80,16 +82,17 @@ object FusionCoordinator {
         }
     }
 
-    private fun trackerCoverageDiagnostics(tracker: TrackerEvidence): List<String> {
-        val intervals = tracker.record.recognitionCoverage
+    private fun trackerCoverageDiagnostics(tracker: TrackerEvidenceInput): List<String> {
+        val intervals = tracker.recognitionCoverage
         if (intervals.isEmpty()) return listOf(
-            "Tracker match finalization was observed, but screenshot-recognition coverage was not measured. " +
+            (if (tracker.endpointKnown) "Tracker match finalization was observed, but screenshot-recognition coverage was not measured. "
+             else "Captured evidence has unknown completion and unmeasured screenshot-recognition coverage. ") +
                 "Missing tracker events must not be treated as confirmed player inactivity.",
         )
         val counts = RecognitionCoverageState.entries.associateWith { state ->
             intervals.count { it.state == state }
         }
-        val truncation = if (tracker.record.recognitionCoverageTruncated) {
+        val truncation = if (tracker.recognitionCoverageTruncated) {
             " The interval list was truncated; omitted coverage must remain unknown."
         } else ""
         return listOf(

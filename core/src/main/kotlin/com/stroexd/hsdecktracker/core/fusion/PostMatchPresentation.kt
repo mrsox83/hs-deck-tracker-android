@@ -23,6 +23,9 @@ object PostMatchPresentation {
 
     /** Compares saved truth with the immutable tracker record incorporated at fusion time. */
     fun fusionConsistency(record: MatchRecord, entry: FusionImportEntry): FusionConsistencyNotice {
+        if ("CAPTURE_ONLY_OUTCOME_UNKNOWN" in entry.coverageWarnings) return FusionConsistencyNotice(
+            FusionConsistency.UNKNOWN_LEGACY, "Captured outcome remains unknown",
+            "This immutable fusion was made from capture-only evidence, not a confirmed completed result. The saved game is separate; both are retained.")
         val fusedRevision = entry.fusedRecordRevision
         val fusedResult = entry.fusedRecordResult
         if (fusedRevision == null || fusedResult == null) return FusionConsistencyNotice(

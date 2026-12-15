@@ -25,10 +25,11 @@ object PowerContinuationStitcher {
     fun evaluate(
         earlier: ReducedPowerMatch,
         later: ReducedPowerMatch,
-        tracker: TrackerEvidence,
+        tracker: TrackerEvidenceInput,
         zoneId: ZoneId,
     ): PowerContinuationDecision {
         val rejected = mutableListOf<String>()
+        if (!tracker.endpointKnown) rejected += "capture stop is not evidenced game completion; continuation endpoint cannot be verified"
         if (earlier.completed) rejected += "earlier segment is already complete"
         if (earlier.sourceTruncated) rejected += "earlier segment is source-truncated"
         if (!later.completed || later.endedLogTime == null || later.endedEvidence == null) {
@@ -44,7 +45,7 @@ object PowerContinuationStitcher {
         } else {
             val sessionGap = Duration.between(earlierEnd, laterStart).seconds
             if (sessionGap !in 0..MAX_SESSION_GAP_SECONDS) rejected += "session gap is outside 0..$MAX_SESSION_GAP_SECONDS seconds"
-            val trackerDelta = kotlin.math.abs(Duration.between(laterEnd, java.time.Instant.ofEpochMilli(tracker.record.timestamp)).seconds)
+            val trackerDelta = kotlin.math.abs(Duration.between(laterEnd, java.time.Instant.ofEpochMilli(tracker.timestamp)).seconds)
             if (trackerDelta > MAX_TRACKER_END_DELTA_SECONDS) rejected += "tracker endpoint is outside $MAX_TRACKER_END_DELTA_SECONDS seconds"
         }
 

@@ -66,14 +66,15 @@ data class PowerPairingFacts(
 }
 
 object FusionPairing {
-    fun decide(tracker: TrackerEvidence, powers: List<PowerPairingFacts>, trackerCardIds: Set<String> = emptySet()): PairingDecision {
-        val trackerEnd = Instant.ofEpochMilli(tracker.record.timestamp)
+    fun decide(tracker: TrackerEvidenceInput, powers: List<PowerPairingFacts>, trackerCardIds: Set<String> = emptySet()): PairingDecision {
+        EvidenceAdapters.validateInput(tracker)
+        val trackerEnd = Instant.ofEpochMilli(tracker.timestamp)
         val candidates = powers.map { power ->
             val reasons = mutableListOf<String>()
             val rejected = mutableListOf<String>()
             val evidence = mutableListOf<EvidenceRef>()
             var score = 0
-            power.endedAt?.let {
+            power.endedAt?.takeIf { tracker.endpointKnown }?.let {
                 val seconds = kotlin.math.abs(Duration.between(it, trackerEnd).seconds)
                 if (seconds <= 120 && power.endEvidence.isNotEmpty()) {
                     score += 2; reasons += "endpoints differ by ${seconds}s"
@@ -83,20 +84,20 @@ object FusionPairing {
                 else if (seconds <= 120) rejected += "endpoint agreement lacks source evidence"
                 else rejected += "endpoint outside 120s window"
             }
-            power.result?.let {
-                if (it == tracker.record.result && power.resultEvidence.isNotEmpty()) {
+            power.result?.takeIf { tracker.result != null }?.let {
+                if (it == tracker.result && power.resultEvidence.isNotEmpty()) {
                     score += 2; reasons += "result agrees"; evidence += power.resultEvidence
                     evidence += EvidenceRef(tracker.source.id, jsonPointer = "/result", rule = "pairing-result/1")
-                } else if (it == tracker.record.result) rejected += "result agreement lacks source evidence"
+                } else if (it == tracker.result) rejected += "result agreement lacks source evidence"
                 else rejected += "result conflicts"
             }
             power.wentFirst?.let {
-                if (tracker.record.wentFirst == null) Unit
-                else if (it == tracker.record.wentFirst && power.wentFirstEvidence.isNotEmpty()) {
+                if (tracker.wentFirst == null) Unit
+                else if (it == tracker.wentFirst && power.wentFirstEvidence.isNotEmpty()) {
                     score += 1; reasons += "first-player evidence agrees"; evidence += power.wentFirstEvidence
-                    evidence += EvidenceRef(tracker.source.id, jsonPointer = "/wentFirst", rule = "pairing-first-player/1")
+                    evidence += EvidenceRef(tracker.source.id, jsonPointer = if (tracker.captured != null) "/state/wentFirst" else "/wentFirst", rule = "pairing-first-player/1")
                 }
-                else if (it == tracker.record.wentFirst) rejected += "first-player agreement lacks source evidence"
+                else if (it == tracker.wentFirst) rejected += "first-player agreement lacks source evidence"
                 else rejected += "first-player evidence conflicts"
             }
             val anchors = trackerCardIds intersect power.anchorCardIds
@@ -116,9 +117,9 @@ object FusionPairing {
         return PairingDecision(PairingStatus.ACCEPTED, viable[0].powerSourceId, candidates, "Unique candidate supported by multiple characteristics")
     }
 
-    fun rejectComposite(tracker: TrackerEvidence, powerSourceIds: List<String>): PairingDecision = PairingDecision(
+    fun rejectComposite(tracker: TrackerEvidenceInput, powerSourceIds: List<String>): PairingDecision = PairingDecision(
         status = PairingStatus.REJECTED_COMPOSITE,
         candidates = powerSourceIds.map { PairingCandidate(it, 0, emptyList(), listOf("tracker record spans multiple CREATE_GAME segments")) },
-        reason = "Tracker ${tracker.record.id} is composite; duration, result and turns are not assigned wholesale",
+        reason = "Tracker ${tracker.id} is composite; duration, result and turns are not assigned wholesale",
     )
 }

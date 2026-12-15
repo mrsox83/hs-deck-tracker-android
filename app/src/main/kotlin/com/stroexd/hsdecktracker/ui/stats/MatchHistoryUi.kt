@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -500,6 +501,8 @@ fun MatchDetailScreen(navController: NavHostController, matchId: String) {
     val db = cardState.db
     var editing by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var quickExport by remember(matchId) { mutableStateOf(false) }
+    var matchMenu by remember { mutableStateOf(false) }
     var showPostMatchLogs by remember { mutableStateOf(false) }
     var selectedCard by remember { mutableStateOf<Card?>(null) }
     val importFusion = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -532,7 +535,7 @@ fun MatchDetailScreen(navController: NavHostController, matchId: String) {
     }
 
     if (showPostMatchLogs && match != null) {
-        PostMatchLogsDialog(container, match) { showPostMatchLogs = false }
+        PostMatchLogsDialog(container, match, prepareOnOpen = quickExport) { showPostMatchLogs = false }
     }
 
     Scaffold(
@@ -546,37 +549,45 @@ fun MatchDetailScreen(navController: NavHostController, matchId: String) {
                 },
                 actions = {
                     if (match != null) {
-                        IconButton(onClick = { importFusion.launch(arrayOf("application/zip", "application/octet-stream")) }) {
-                            Icon(Icons.Filled.Timeline, contentDescription = stringResource(R.string.import_fusion_bundle))
-                        }
-                        IconButton(
-                            onClick = {
-                                scope.launch {
-                                    runCatching { container.exportSavedMatch(match.id) }
-                                        .onSuccess { result ->
-                                            val message = when (result) {
-                                                CompletedMatchExporter.Result.WRITTEN -> R.string.match_export_success
-                                                CompletedMatchExporter.Result.ALREADY_PRESENT -> R.string.match_export_already_present
-                                            }
-                                            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
-                                        }
-                                        .onFailure {
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                context.getString(R.string.export_failed, it.message.orEmpty()),
-                                                android.widget.Toast.LENGTH_LONG,
-                                            ).show()
-                                        }
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Filled.FileDownload, contentDescription = stringResource(R.string.export_match_json))
-                        }
-                        IconButton(onClick = { context.shareText(context.getString(R.string.hearthstone_game), matchSummary(context, match, db)) }) {
-                            Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.share))
-                        }
                         IconButton(onClick = { editing = true }) { Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.edit)) }
-                        IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.delete)) }
+                        Box {
+                            IconButton(onClick = { matchMenu = true }) {
+                                Icon(Icons.Filled.MoreVert, contentDescription = "Match options")
+                            }
+                            DropdownMenu(expanded = matchMenu, onDismissRequest = { matchMenu = false }) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.share)) }, onClick = {
+                                    matchMenu = false
+                                    context.shareText(context.getString(R.string.hearthstone_game), matchSummary(context, match, db))
+                                })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.import_fusion_bundle)) }, onClick = {
+                                    matchMenu = false
+                                    importFusion.launch(arrayOf("application/zip", "application/octet-stream"))
+                                })
+                                DropdownMenuItem(text = { Text(stringResource(R.string.export_match_json)) }, onClick = {
+                                    matchMenu = false
+                                    scope.launch {
+                                        runCatching { container.exportSavedMatch(match.id) }
+                                            .onSuccess { result ->
+                                                val message = when (result) {
+                                                    CompletedMatchExporter.Result.WRITTEN -> R.string.match_export_success
+                                                    CompletedMatchExporter.Result.ALREADY_PRESENT -> R.string.match_export_already_present
+                                                }
+                                                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                                            }
+                                            .onFailure {
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    context.getString(R.string.export_failed, it.message.orEmpty()),
+                                                    android.widget.Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                    }
+                                })
+                                HorizontalDivider()
+                                DropdownMenuItem(text = { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) },
+                                    onClick = { matchMenu = false; confirmDelete = true })
+                            }
+                        }
                     }
                 },
             )
@@ -609,8 +620,18 @@ fun MatchDetailScreen(navController: NavHostController, matchId: String) {
                 MatchHeaderCard(match, onOpenDeck = deck?.let { d -> { navController.navigate(Routes.deck(d.id)) } })
             }
             item {
-                FilledTonalButton(onClick = { showPostMatchLogs = true }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Text("Collect logs and fuse — manual pilot")
+                val fused = fusionEntry?.state == FusionImportState.FUSED_LOCAL
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                        quickExport = true
+                        showPostMatchLogs = true
+                    }) { Text(if (fused) "Save coach ZIP" else "Collect, fuse & save ZIP") }
+                    Text(if (fused) "Uses the saved fusion. No new log access."
+                        else "Stops tracking and checks Hearthstone logs with Shizuku. Files may include account names.",
+                        style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { quickExport = false; showPostMatchLogs = true }) {
+                        Text(if (fused) "Export options" else "Log options & recovery")
+                    }
                 }
             }
             fusionEntry?.let { entry ->
@@ -864,6 +885,7 @@ private fun TimelineLine(@StringRes label: Int, text: String, color: Color) {
 private fun EditMatchDialog(match: MatchRecord, saving: Boolean, onDismiss: () -> Unit, onSave: (MatchRecord) -> Unit) {
     var result by remember { mutableStateOf(match.result) }
     var opponent by remember { mutableStateOf(match.opponentClass) }
+    var opponentTouched by remember { mutableStateOf(false) }
     var archetype by remember { mutableStateOf(match.opponentArchetype.orEmpty()) }
     var wentFirst by remember { mutableStateOf(match.wentFirst) }
     var notes by remember { mutableStateOf(match.notes) }
@@ -884,7 +906,7 @@ private fun EditMatchDialog(match: MatchRecord, saving: Boolean, onDismiss: () -
                 Text(stringResource(R.string.opponent_class), style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     (HsClass.playable + HsClass.UNKNOWN).forEach { cls ->
-                        FilterChip(selected = opponent == cls, onClick = { opponent = cls }, label = { Text(cls.label()) })
+                        FilterChip(selected = opponent == cls, onClick = { opponent = cls; opponentTouched = true }, label = { Text(cls.label()) })
                     }
                 }
                 OutlinedTextField(
@@ -911,7 +933,7 @@ private fun EditMatchDialog(match: MatchRecord, saving: Boolean, onDismiss: () -
                 enabled = !saving,
                 onClick = {
                     onSave(
-                        match.copy(
+                        (if (opponentTouched) match.withManualOpponentClass(opponent) else match).copy(
                             result = result,
                             opponentClass = opponent,
                             opponentArchetype = archetype.trim().ifBlank { null },

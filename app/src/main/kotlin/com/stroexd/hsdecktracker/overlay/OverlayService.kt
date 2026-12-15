@@ -90,7 +90,7 @@ class OverlayService : Service() {
         recognizer = startScreenRecognition(
             MediaProjectionSource(this, projection),
             maskProvider = { window.bounds },
-            onStopped = { recognizer = null },
+            onStopped = { stopped -> if (recognizer === stopped) recognizer = null },
         )
     }
 

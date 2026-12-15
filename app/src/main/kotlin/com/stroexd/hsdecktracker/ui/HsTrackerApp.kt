@@ -18,10 +18,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -92,6 +94,14 @@ fun HsTrackerApp(
     playRequested: Boolean = false,
     onPlayHandled: () -> Unit = {},
 ) {
+    val finishContainer = LocalAppContainer.current
+    val finishTarget by finishContainer.activeCoachFinishTarget.collectAsStateWithLifecycle()
+    finishTarget?.let { draftId ->
+        key(draftId) {
+            com.stroexd.hsdecktracker.ui.tracker.ActiveCaptureFinishDialog(finishContainer, draftId,
+                onDismiss = { finishContainer.closeActiveCoachFinish(draftId) })
+        }
+    }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route

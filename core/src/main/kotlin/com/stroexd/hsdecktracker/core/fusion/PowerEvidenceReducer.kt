@@ -73,12 +73,19 @@ object PowerEvidenceReducer {
         var pendingPlayer: PlayerRestoration.Pending? = null
         var epochStartLine = 0
         var restoredActive: Int? = null
+        val choiceAliasProofs = ChoicePlayerAlias.proofs(match)
+        val appliedChoiceAliases = mutableSetOf<ChoicePlayerAlias.Proof>()
+        val choiceBoundAliases = mutableMapOf<String, String>()
+        val conflictingChoiceAliases = mutableSetOf<String>()
+        fun resolveReference(value: String): String? = entityReference(value, aliases)
+            ?: choiceBoundAliases[value.trim()]
         val restoredIds = mutableSetOf<String>()
         val quarantinedIds = mutableSetOf<String>()
 
         fun quarantine(id: String, sequence: Int, line: Int, time: String, evidence: EvidenceRef) {
             quarantinedIds += id
             aliases.entries.removeAll { it.value == id }
+            choiceBoundAliases.entries.removeAll { it.value == id }
             mutableEntities[id]?.let { entity ->
                 entity.tags.clear()
                 entity.tags["RESTORATION_CONFLICT"] = "1"
@@ -216,6 +223,43 @@ object PowerEvidenceReducer {
                     }
                 }
             }
+            val readyProofs = choiceAliasProofs.filter {
+                it !in appliedChoiceAliases && it.start >= epochStartLine && it.ready < line
+            }.groupBy { it.ready }.toSortedMap()
+            for ((_, batch) in readyProofs) {
+                appliedChoiceAliases.addAll(batch)
+                val eligible = batch.mapNotNull { proof ->
+                    val id = aliases[proof.oldName] ?: return@mapNotNull null
+                    val player = mutableEntities[id] ?: return@mapNotNull null
+                    if (playerNamesByController[proof.controller].orEmpty().none {
+                        it.first == proof.oldName && (it.second.sourceLine ?: -1) in epochStartLine..proof.start
+                    } || id in quarantinedIds || player.tags["PLAYER_ID"] != proof.controller.toString() ||
+                        player.history.none { it.name == "PLAYER_ID" && it.value == proof.controller.toString() && it.sourceLine <= proof.start } ||
+                        mutableEntities.values.count { it.tags["PLAYER_ID"] == proof.controller.toString() } != 1 ||
+                        proof.entities.any { entity -> mutableEntities[entity]?.controller?.value?.let { it != proof.controller } == true }) null
+                    else proof to id
+                }
+                for ((name, bindings) in eligible.groupBy { it.first.newName }) {
+                    if (name in conflictingChoiceAliases) continue
+                    val ids = bindings.map { it.second }.distinct()
+                    // Explicit source mappings always outrank supplemental choice evidence.
+                    if (aliases[name] != null) continue
+                    val existing = choiceBoundAliases[name]
+                    if (ids.size != 1 || existing != null && existing != ids.single()) {
+                        choiceBoundAliases.remove(name)
+                        conflictingChoiceAliases += name
+                        continue
+                    }
+                    // An already explicit alias is not owned or revoked by this supplemental bridge.
+                    if (existing != null) continue
+                    val (proof, id) = bindings.first()
+                    choiceBoundAliases[name] = id
+                    // Supplemental resolution is local to this epoch. Do not promote it into generic
+                    // aliasHistory, which continuation matching treats as cross-segment identity proof.
+                    // The original choice records and this source-line receipt retain the bridge proof.
+                    diagnostics += "Choice-stage player alias validated prospectively: offered header source line ${proof.start}, confirmation header ${proof.confirmation}, descriptor ${proof.ready}; earlier checkpoints unchanged"
+                }
+            }
             // A rejected reveal must not establish a name that later TAG_CHANGE lines
             // could use to bypass strict recipient validation.
             if (!(body.startsWith("SHOW_ENTITY") || body.startsWith("CHANGE_ENTITY")) ||
@@ -228,7 +272,7 @@ object PowerEvidenceReducer {
             // The literal game name is bound only by this epoch's explicit declaration,
             // never by a player/account alias or a guessed numeric ID.
             val tagEntity = if (tagEntityText == "GameEntity") gameEntityId
-                else if (tagEntityText != null) entityReference(tagEntityText, aliases) else pendingEntity
+                else if (tagEntityText != null) resolveReference(tagEntityText) else pendingEntity
             if (tagName != null && tagValue != null && tagEntity != null) {
                 val rawPrefix = "TAG_CHANGE Entity=$tagEntityText tag=$tagName value="
                 if (tagEntityText != null && body.startsWith(rawPrefix) && body.removePrefix(rawPrefix).trim() == tagValue) {
@@ -298,8 +342,8 @@ object PowerEvidenceReducer {
                     val targetText = event.string("target")
                     observeAlias(actorText, aliases)
                     observeAlias(targetText, aliases)
-                    val actor = actorText?.let { entityReference(it, aliases) }
-                    val target = targetText?.let { entityReference(it, aliases) }
+                    val actor = actorText?.let { resolveReference(it) }
+                    val target = targetText?.let { resolveReference(it) }
                     observeDescriptor(mutableEntities, actorText, evidence, aliases)
                     observeDescriptor(mutableEntities, targetText, evidence, aliases)
                     if (blockStack.isEmpty()) captureSnapshot(sequence, "BEFORE_ACTION", false, evidence)
@@ -332,6 +376,8 @@ object PowerEvidenceReducer {
                         previousSnapshotState = null
                         mutableEntities.clear()
                         aliases.clear()
+                        choiceBoundAliases.clear()
+                        conflictingChoiceAliases.clear()
                         pendingEntity = null
                         diagnostics += if (rewindObserved)
                             "Chronology epoch $chronologyEpoch begins at source line $line after an observed gameplay rewind"
@@ -361,7 +407,7 @@ object PowerEvidenceReducer {
                 val id = created?.first
                 if (id != null && id !in quarantinedIds) mutableEntities[id]?.observeVisibility(true, evidence)
             } else if (body.startsWith("HIDE_ENTITY")) {
-                val id = entityReference(body, aliases)
+                val id = resolveReference(body)
                 if (id != null) mutableEntities.getOrPut(id) { MutableEntity(id) }.observeVisibility(false, evidence)
             }
         }
